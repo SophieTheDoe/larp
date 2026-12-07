@@ -22,7 +22,6 @@
 //! for the present ([`take_bars`]), which repaints the bars on the frames
 //! generated from the texture.
 
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -108,13 +107,17 @@ static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 /// texture ([`hero_scissor`]), drained by [`take_bars`] at its present.
 static BARS: Mutex<Vec<(usize, RECT)>> = Mutex::new(Vec::new());
 
-thread_local! {
-    /// [`take_bars`]' and [`complement_into`]'s scratch, reused across
-    /// presents: the drained scissors and the complement's two work
-    /// buffers — no allocation per frame once warmed.
-    static BARS_SCRATCH: RefCell<Vec<RECT>> = const { RefCell::new(Vec::new()) };
-    static BARS_FREE: RefCell<Vec<RECT>> = const { RefCell::new(Vec::new()) };
-    static BARS_NEXT: RefCell<Vec<RECT>> = const { RefCell::new(Vec::new()) };
+/// The buffers [`take_bars`] and [`complement_into`] work in, kept by the
+/// caller across presents: the bars' rectangles out, the drained scissors
+/// and the complement's two work buffers — no allocation per frame once
+/// warmed.
+#[derive(Default)]
+pub(crate) struct BarScratch {
+    /// The bars' rectangles ([`take_bars`]' output).
+    pub out: Vec<RECT>,
+    scissors: Vec<RECT>,
+    free: Vec<RECT>,
+    next: Vec<RECT>,
 }
 
 // Since the last line about it (every ten seconds): copies recorded,
@@ -176,8 +179,10 @@ pub(crate) fn before_target_draw(
     {
         hero_scissor(shown, scissors);
     }
-    let composite =
-        triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
+    let composite = triangle
+        && INTERFACE_COMPOSITE
+            .iter()
+            .all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -185,7 +190,11 @@ pub(crate) fn before_target_draw(
         let mut seen = lock(&SEEN);
         if !seen.contains(&key) && seen.len() < 24 {
             seen.push(key);
-            let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+            let hashes: Vec<&str> = pipeline
+                .stages
+                .iter()
+                .map(|s| s.shader.hash.as_str())
+                .collect();
             tracing::info!(
                 pipeline = %pipeline.name,
                 state = %pipeline.state,
@@ -207,7 +216,9 @@ pub(crate) fn before_target_draw(
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     // The target's host copy and the layout it is in at this point of the
     // list's recording: the copy's barriers bracket from and back to it.
-    let Some(host_texture) = crate::resource::host_copy(target) else { return };
+    let Some(host_texture) = crate::resource::host_copy(target) else {
+        return;
+    };
     let Some(layout) = list.layout_now(&host_texture) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -218,11 +229,18 @@ pub(crate) fn before_target_draw(
         }
         return;
     };
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some(copy) = hudless_texture(texture, id) else {
+        return;
+    };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
-    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    let [to, back] = crate::barriers::around(
+        texture,
+        crate::barriers::WHOLE,
+        layout,
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
     // ours is a copy's destination; same size, one level, formats of one
@@ -235,7 +253,11 @@ pub(crate) fn before_target_draw(
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    pending.push(Copied {
+        id,
+        target: shown,
+        texture: copy,
+    });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -301,41 +323,51 @@ fn hero_scissor(shown: usize, scissors: &[RECT]) {
 /// the title's picture — for the frames generated from it to repaint,
 /// written into `out` (kept by the caller across presents: no allocation
 /// per frame). The recorded scissors are drained; empty where they
-/// covered the whole texture (no bars).
-pub(crate) fn take_bars(shown: usize, size: [u32; 2], out: &mut Vec<RECT>) {
-    out.clear();
-    let any = BARS_SCRATCH.with(|scissors| {
-        let mut scissors = scissors.borrow_mut();
-        scissors.clear();
-        {
-            let mut bars = lock(&BARS);
-            let sc = &mut *scissors;
-            bars.retain(|(t, r)| {
-                if *t == shown {
-                    sc.push(*r);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        if scissors.is_empty() {
-            return false;
-        }
-        complement_into(&scissors, size, out);
-        !out.is_empty()
-    });
-    if any {
+/// covered the whole texture (no bars). `s` is the caller's scratch,
+/// kept across presents: no allocation per frame.
+pub(crate) fn take_bars(shown: usize, size: [u32; 2], s: &mut BarScratch) {
+    s.out.clear();
+    s.scissors.clear();
+    {
+        let mut bars = lock(&BARS);
+        let sc = &mut s.scissors;
+        bars.retain(|(t, r)| {
+            if *t == shown {
+                sc.push(*r);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    if s.scissors.is_empty() {
+        return;
+    }
+    let BarScratch {
+        out,
+        scissors,
+        free,
+        next,
+    } = s;
+    complement_into(scissors, size, out, free, next);
+    if !out.is_empty() {
         HUD_COUNTS[HUD_BAR_FRAMES].fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// What of `size` ([width, height]) the `scissors` do not cover, as
-/// rectangles: the bars, into `out`. The scissors' union is taken out of
-/// the whole texture, rectangle by rectangle, on two scratch buffers
-/// reused across calls; past a bound the answer is none (a scissor set
-/// that is not a few rectangles is not a cinematic's).
-fn complement_into(scissors: &[RECT], size: [u32; 2], out: &mut Vec<RECT>) {
+/// rectangles: the bars, into `out`, worked on `free` and `next` (the
+/// caller's scratch, reused across calls). The scissors' union is taken
+/// out of the whole texture, rectangle by rectangle; past a bound the
+/// answer is none (a scissor set that is not a few rectangles is not a
+/// cinematic's).
+fn complement_into(
+    scissors: &[RECT],
+    size: [u32; 2],
+    out: &mut Vec<RECT>,
+    free: &mut Vec<RECT>,
+    next: &mut Vec<RECT>,
+) {
     out.clear();
     let whole = RECT {
         left: 0,
@@ -343,93 +375,87 @@ fn complement_into(scissors: &[RECT], size: [u32; 2], out: &mut Vec<RECT>) {
         right: size[0] as i32,
         bottom: size[1] as i32,
     };
-    let capped = BARS_FREE.with(|free| {
-        BARS_NEXT.with(|next| {
-            let mut free = free.borrow_mut();
-            let mut next = next.borrow_mut();
-            free.clear();
-            free.push(whole);
-            for sc in scissors {
-                let cut = RECT {
-                    left: sc.left.clamp(whole.left, whole.right),
-                    top: sc.top.clamp(whole.top, whole.bottom),
-                    right: sc.right.clamp(whole.left, whole.right),
-                    bottom: sc.bottom.clamp(whole.top, whole.bottom),
-                };
-                if cut.left >= cut.right || cut.top >= cut.bottom {
-                    continue;
-                }
-                next.clear();
-                next.reserve(free.len() + 3);
-                for r in free.drain(..) {
-                    if cut.right <= r.left
-                        || cut.left >= r.right
-                        || cut.bottom <= r.top
-                        || cut.top >= r.bottom
-                    {
-                        next.push(r);
-                        continue;
-                    }
-                    let xl = r.left.max(cut.left);
-                    let xr = r.right.min(cut.right);
-                    let yt = r.top.max(cut.top);
-                    let yb = r.bottom.min(cut.bottom);
-                    // What of `r` the cut does not cover: the full-height strips
-                    // beside it, and the strips above and below it between them.
-                    if cut.left > r.left {
-                        next.push(RECT {
-                            left: r.left,
-                            top: r.top,
-                            right: xl,
-                            bottom: r.bottom,
-                        });
-                    }
-                    if cut.right < r.right {
-                        next.push(RECT {
-                            left: xr,
-                            top: r.top,
-                            right: r.right,
-                            bottom: r.bottom,
-                        });
-                    }
-                    if yt > r.top {
-                        next.push(RECT {
-                            left: xl,
-                            top: r.top,
-                            right: xr,
-                            bottom: yt,
-                        });
-                    }
-                    if yb < r.bottom {
-                        next.push(RECT {
-                            left: xl,
-                            top: yb,
-                            right: xr,
-                            bottom: r.bottom,
-                        });
-                    }
-                }
-                if next.len() > 256 {
-                    return true;
-                }
-                std::mem::swap(&mut *free, &mut *next);
+    free.clear();
+    free.push(whole);
+    for sc in scissors {
+        let cut = RECT {
+            left: sc.left.clamp(whole.left, whole.right),
+            top: sc.top.clamp(whole.top, whole.bottom),
+            right: sc.right.clamp(whole.left, whole.right),
+            bottom: sc.bottom.clamp(whole.top, whole.bottom),
+        };
+        if cut.left >= cut.right || cut.top >= cut.bottom {
+            continue;
+        }
+        next.clear();
+        next.reserve(free.len() + 3);
+        for r in free.drain(..) {
+            if cut.right <= r.left
+                || cut.left >= r.right
+                || cut.bottom <= r.top
+                || cut.top >= r.bottom
+            {
+                next.push(r);
+                continue;
             }
-            free.retain(|r| r.left < r.right && r.top < r.bottom);
-            out.extend_from_slice(&free);
-            false
-        })
-    });
-    if capped {
-        out.clear();
+            let xl = r.left.max(cut.left);
+            let xr = r.right.min(cut.right);
+            let yt = r.top.max(cut.top);
+            let yb = r.bottom.min(cut.bottom);
+            // What of `r` the cut does not cover: the full-height strips
+            // beside it, and the strips above and below it between them.
+            if cut.left > r.left {
+                next.push(RECT {
+                    left: r.left,
+                    top: r.top,
+                    right: xl,
+                    bottom: r.bottom,
+                });
+            }
+            if cut.right < r.right {
+                next.push(RECT {
+                    left: xr,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                });
+            }
+            if yt > r.top {
+                next.push(RECT {
+                    left: xl,
+                    top: r.top,
+                    right: xr,
+                    bottom: yt,
+                });
+            }
+            if yb < r.bottom {
+                next.push(RECT {
+                    left: xl,
+                    top: yb,
+                    right: xr,
+                    bottom: r.bottom,
+                });
+            }
+        }
+        if next.len() > 256 {
+            out.clear();
+            return;
+        }
+        std::mem::swap(free, next);
     }
+    free.retain(|r| r.left < r.right && r.top < r.bottom);
+    out.extend_from_slice(free);
 }
 
 /// [`complement_into`] collecting into a fresh `Vec`: the tests' form.
 #[cfg(test)]
 fn complement(scissors: &[RECT], size: [u32; 2]) -> Vec<RECT> {
-    let mut out = Vec::new();
-    complement_into(scissors, size, &mut out);
-    out
+    let mut s = BarScratch::default();
+    let BarScratch {
+        out, free, next, ..
+    } = &mut s;
+    complement_into(scissors, size, out, free, next);
+    std::mem::take(out)
 }
 
 /// One of the four textures the colour without the interface is copied to
@@ -460,7 +486,10 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     };
     let size = [desc.Width as u32, desc.Height];
     let mut slot = lock(&HUD_TEXTURES);
-    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+    if slot
+        .as_ref()
+        .is_none_or(|t| t.size != size || t.format != format.0)
+    {
         let mut ours = desc;
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -469,7 +498,11 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
             .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect::<Option<Vec<_>>>()?;
         let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
+        *slot = Some(HudlessTextures {
+            size,
+            format: format.0,
+            textures,
+        });
     }
     let textures = &slot.as_ref()?.textures;
     // A texture a copy still to be presented names is not written over.
@@ -477,7 +510,10 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     let submitted = lock(&HUD_SUBMITTED);
     let busy = |t: &ID3D12Resource| {
         let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+        pending
+            .iter()
+            .chain(submitted.iter())
+            .any(|c| c.texture.as_raw() as usize == at)
     };
     for i in 0..4 {
         let pick = (id as usize + i) % 4;
@@ -517,11 +553,18 @@ pub(crate) fn submitted(id: u64) {
 /// frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let shown_addr = shown.as_raw() as usize;
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
-        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
+    if !SHOWN
+        .iter()
+        .any(|s| s.load(Ordering::Relaxed) == shown_addr)
+    {
+        SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()]
+            .store(shown_addr, Ordering::Relaxed);
     }
     let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+    let first = submitted
+        .iter()
+        .position(|c| c.target == shown_addr)
+        .map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
@@ -555,6 +598,16 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rectangle in one line: rustfmt would spread each field over its own.
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
 
     fn assert_complement_matches_grid(scissors: &[RECT], size: [u32; 2]) {
         let out = complement(scissors, size);
@@ -613,35 +666,15 @@ mod tests {
 
     #[test]
     fn complement_finds_cinematic_bars_and_ignores_full_scissor() {
-        let full = [RECT {
-            left: 0,
-            top: 0,
-            right: 3840,
-            bottom: 2160,
-        }];
+        let full = [r(0, 0, 3840, 2160)];
         assert!(complement(&full, [3840, 2160]).is_empty());
 
-        let letterbox = [RECT {
-            left: 0,
-            top: 104,
-            right: 3840,
-            bottom: 2056,
-        }];
+        let letterbox = [r(0, 104, 3840, 2056)];
         assert_eq!(
             complement(&letterbox, [3840, 2160]),
             vec![
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: 3840,
-                    bottom: 104
-                },
-                RECT {
-                    left: 0,
-                    top: 2056,
-                    right: 3840,
-                    bottom: 2160
-                },
+                r(0, 0, 3840, 104),
+                r(0, 2056, 3840, 2160),
             ]
         );
     }
@@ -651,24 +684,9 @@ mod tests {
         // Overlapping scissors.
         assert_complement_matches_grid(
             &[
-                RECT {
-                    left: 2,
-                    top: 3,
-                    right: 12,
-                    bottom: 11,
-                },
-                RECT {
-                    left: 7,
-                    top: 6,
-                    right: 17,
-                    bottom: 14,
-                },
-                RECT {
-                    left: 9,
-                    top: 1,
-                    right: 14,
-                    bottom: 15,
-                },
+                r(2, 3, 12, 11),
+                r(7, 6, 17, 14),
+                r(9, 1, 14, 15),
             ],
             [20, 16],
         );
@@ -676,64 +694,24 @@ mod tests {
         // Adjacent scissors (horizontally, vertically, and full-cover quadrant tiling).
         assert_complement_matches_grid(
             &[
-                RECT {
-                    left: 0,
-                    top: 2,
-                    right: 10,
-                    bottom: 10,
-                },
-                RECT {
-                    left: 10,
-                    top: 2,
-                    right: 20,
-                    bottom: 10,
-                },
+                r(0, 2, 10, 10),
+                r(10, 2, 20, 10),
             ],
             [20, 12],
         );
         assert_complement_matches_grid(
             &[
-                RECT {
-                    left: 3,
-                    top: 0,
-                    right: 17,
-                    bottom: 6,
-                },
-                RECT {
-                    left: 3,
-                    top: 6,
-                    right: 17,
-                    bottom: 12,
-                },
+                r(3, 0, 17, 6),
+                r(3, 6, 17, 12),
             ],
             [20, 12],
         );
         let tiled = complement(
             &[
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: 10,
-                    bottom: 6,
-                },
-                RECT {
-                    left: 10,
-                    top: 0,
-                    right: 20,
-                    bottom: 6,
-                },
-                RECT {
-                    left: 0,
-                    top: 6,
-                    right: 10,
-                    bottom: 12,
-                },
-                RECT {
-                    left: 10,
-                    top: 6,
-                    right: 20,
-                    bottom: 12,
-                },
+                r(0, 0, 10, 6),
+                r(10, 0, 20, 6),
+                r(0, 6, 10, 12),
+                r(10, 6, 20, 12),
             ],
             [20, 12],
         );
@@ -742,24 +720,14 @@ mod tests {
         // Full-target and oversized full-target scissors leave empty complement.
         assert!(
             complement(
-                &[RECT {
-                    left: 0,
-                    top: 0,
-                    right: 20,
-                    bottom: 12
-                }],
+                &[r(0, 0, 20, 12)],
                 [20, 12]
             )
             .is_empty()
         );
         assert!(
             complement(
-                &[RECT {
-                    left: -5,
-                    top: -3,
-                    right: 25,
-                    bottom: 15
-                }],
+                &[r(-5, -3, 25, 15)],
                 [20, 12]
             )
             .is_empty()
@@ -768,65 +736,25 @@ mod tests {
         // Clipped, out-of-bounds, and degenerate scissors.
         assert_complement_matches_grid(
             &[
-                RECT {
-                    left: -4,
-                    top: -2,
-                    right: 8,
-                    bottom: 6,
-                },
-                RECT {
-                    left: 14,
-                    top: 8,
-                    right: 28,
-                    bottom: 20,
-                },
-                RECT {
-                    left: -10,
-                    top: 0,
-                    right: -1,
-                    bottom: 12,
-                },
-                RECT {
-                    left: 20,
-                    top: 0,
-                    right: 30,
-                    bottom: 12,
-                },
-                RECT {
-                    left: 9,
-                    top: 4,
-                    right: 4,
-                    bottom: 10,
-                },
-                RECT {
-                    left: 5,
-                    top: 7,
-                    right: 5,
-                    bottom: 11,
-                },
+                r(-4, -2, 8, 6),
+                r(14, 8, 28, 20),
+                r(-10, 0, -1, 12),
+                r(20, 0, 30, 12),
+                r(9, 4, 4, 10),
+                r(5, 7, 5, 11),
             ],
             [20, 12],
         );
         assert!(
             complement(
-                &[RECT {
-                    left: 0,
-                    top: 0,
-                    right: 16,
-                    bottom: 16
-                }],
+                &[r(0, 0, 16, 16)],
                 [0, 16]
             )
             .is_empty()
         );
         assert!(
             complement(
-                &[RECT {
-                    left: 0,
-                    top: 0,
-                    right: 16,
-                    bottom: 16
-                }],
+                &[r(0, 0, 16, 16)],
                 [16, 0]
             )
             .is_empty()
@@ -844,12 +772,7 @@ mod tests {
         for _ in 0..120 {
             let count = next_i32(0, 7) as usize;
             let scissors: Vec<RECT> = (0..count)
-                .map(|_| RECT {
-                    left: next_i32(-4, 26),
-                    top: next_i32(-4, 18),
-                    right: next_i32(-2, 28),
-                    bottom: next_i32(-2, 20),
-                })
+                .map(|_| r(next_i32(-4, 26), next_i32(-4, 18), next_i32(-2, 28), next_i32(-2, 20)))
                 .collect();
             assert_complement_matches_grid(&scissors, [24, 16]);
         }
@@ -859,175 +782,66 @@ mod tests {
         let mut holes = Vec::with_capacity(86);
         for k in 0..85 {
             let p = 2 * k + 1;
-            holes.push(RECT {
-                left: p,
-                top: p,
-                right: p + 1,
-                bottom: p + 1,
-            });
+            holes.push(r(p, p, p + 1, p + 1));
         }
         let at_cap = complement(&holes, [256, 256]);
         assert_eq!(at_cap.len(), 256);
         assert_complement_matches_grid(&holes, [256, 256]);
 
-        holes.push(RECT {
-            left: 171,
-            top: 171,
-            right: 172,
-            bottom: 172,
-        });
+        holes.push(r(171, 171, 172, 172));
         assert!(complement(&holes, [256, 256]).is_empty());
         // Cap triggers mid-loop even if a trailing scissor covers the whole target.
-        holes.push(RECT {
-            left: 0,
-            top: 0,
-            right: 256,
-            bottom: 256,
-        });
+        holes.push(r(0, 0, 256, 256));
         assert!(complement(&holes, [256, 256]).is_empty());
     }
 
     #[test]
-    fn hero_scissor_and_take_bars_drain_per_target() {
+    fn take_bars_drains_each_targets_scissors_once() {
+        // Two targets, each scissored differently: the first take_bars of a
+        // target drains its stored scissors into the bars, a second take is
+        // empty, and a sibling target's are untouched until its own take.
         let target_a = 0x1111_0001usize;
         let target_b = 0x2222_0002usize;
-        hero_scissor(
-            target_a,
-            &[RECT {
-                left: 0,
-                top: 24,
-                right: 1280,
-                bottom: 696,
-            }],
-        );
-        hero_scissor(
-            target_b,
-            &[RECT {
-                left: 0,
-                top: 0,
-                right: 1280,
-                bottom: 720,
-            }],
-        );
+        hero_scissor(target_a, &[r(0, 24, 1280, 696)]);
+        hero_scissor(target_b, &[r(0, 0, 1280, 720)]);
 
-        let mut bars = Vec::new();
-        take_bars(target_a, [1280, 720], &mut bars);
-        assert_eq!(
-            bars,
-            vec![
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: 1280,
-                    bottom: 24
-                },
-                RECT {
-                    left: 0,
-                    top: 696,
-                    right: 1280,
-                    bottom: 720
-                },
-            ]
-        );
-        // Drained on first take_bars.
-        take_bars(target_a, [1280, 720], &mut bars);
-        assert!(bars.is_empty());
-        take_bars(target_b, [1280, 720], &mut bars);
-        assert!(bars.is_empty());
-    }
+        let mut s = BarScratch::default();
+        take_bars(target_a, [1280, 720], &mut s);
+        assert_eq!(s.out, vec![r(0, 0, 1280, 24), r(0, 696, 1280, 720)]);
+        take_bars(target_a, [1280, 720], &mut s);
+        assert!(s.out.is_empty());
+        take_bars(target_b, [1280, 720], &mut s);
+        assert!(s.out.is_empty());
 
-    #[test]
-    fn take_bars_drains_stored_scissors_on_first_call_and_returns_empty_on_second() {
-        let target_a = 0x3333_0001usize;
-        let target_b = 0x3333_0002usize;
-
+        // A target scissored in several rectangles, one of them degenerate.
+        let target_c = 0x3333_0001usize;
+        let target_d = 0x3333_0002usize;
         hero_scissor(
-            target_a,
+            target_c,
             &[
-                RECT {
-                    left: -10,
-                    top: 100,
-                    right: 960,
-                    bottom: 980,
-                },
-                RECT {
-                    left: 960,
-                    top: 100,
-                    right: 2000,
-                    bottom: 980,
-                },
-                RECT {
-                    left: 50,
-                    top: 50,
-                    right: 50,
-                    bottom: 100,
-                },
+                r(-10, 100, 960, 980),
+                r(960, 100, 2000, 980),
+                r(50, 50, 50, 100),
             ],
         );
-        hero_scissor(
-            target_b,
-            &[RECT {
-                left: 100,
-                top: 0,
-                right: 1820,
-                bottom: 1080,
-            }],
-        );
+        hero_scissor(target_d, &[r(100, 0, 1820, 1080)]);
 
-        let mut bars = Vec::new();
-        take_bars(target_a, [1920, 1080], &mut bars);
+        take_bars(target_c, [1920, 1080], &mut s);
         assert_eq!(
-            bars,
+            s.out,
             vec![
-                RECT {
-                    left: 960,
-                    top: 0,
-                    right: 1920,
-                    bottom: 100
-                },
-                RECT {
-                    left: 960,
-                    top: 980,
-                    right: 1920,
-                    bottom: 1080
-                },
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: 960,
-                    bottom: 100
-                },
-                RECT {
-                    left: 0,
-                    top: 980,
-                    right: 960,
-                    bottom: 1080
-                },
+                r(960, 0, 1920, 100),
+                r(960, 980, 1920, 1080),
+                r(0, 0, 960, 100),
+                r(0, 980, 960, 1080),
             ]
         );
-        take_bars(target_a, [1920, 1080], &mut bars);
-        assert!(bars.is_empty());
+        take_bars(target_c, [1920, 1080], &mut s);
+        assert!(s.out.is_empty());
 
-        // Sibling target remains intact until its own first take_bars call, then drains.
-        take_bars(target_b, [1920, 1080], &mut bars);
-        assert_eq!(
-            bars,
-            vec![
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: 100,
-                    bottom: 1080
-                },
-                RECT {
-                    left: 1820,
-                    top: 0,
-                    right: 1920,
-                    bottom: 1080
-                },
-            ]
-        );
-        take_bars(target_b, [1920, 1080], &mut bars);
-        assert!(bars.is_empty());
+        take_bars(target_d, [1920, 1080], &mut s);
+        assert_eq!(s.out, vec![r(0, 0, 100, 1080), r(1820, 0, 1920, 1080)]);
+        take_bars(target_d, [1920, 1080], &mut s);
+        assert!(s.out.is_empty());
     }
 }
